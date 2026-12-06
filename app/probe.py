@@ -5,7 +5,7 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Optional
+from typing import Any, Optional
 
 from PIL import Image
 
@@ -13,10 +13,11 @@ from .models import GpuCapability, MediaInfo
 from .utils import subprocess_no_window_flags
 
 
-GPU_CANDIDATES: list[tuple[str, str]] = [
-    ("h264_nvenc", "NVIDIA NVENC"),
-    ("h264_amf", "AMD AMF"),
-    ("h264_qsv", "Intel QuickSync"),
+GPU_VENDORS: list[tuple[str, str, str]] = [
+    # (h264_enc, hevc_enc, label)
+    ("h264_nvenc", "hevc_nvenc", "NVIDIA NVENC"),
+    ("h264_amf", "hevc_amf", "AMD AMF"),
+    ("h264_qsv", "hevc_qsv", "Intel QuickSync"),
 ]
 
 
@@ -44,8 +45,27 @@ def _parse_fraction(raw: str) -> float:
         return 0.0
 
 
+def _extract_stream_rotation(stream: dict[str, Any]) -> int:
+    tags = stream.get("tags") or {}
+    if "rotate" in tags:
+        try:
+            deg = int(round(float(tags["rotate"]))) % 360
+            return deg
+        except (TypeError, ValueError):
+            pass
+
+    for side in stream.get("side_data_list") or []:
+        if "rotation" in side:
+            try:
+                deg = int(round(float(side["rotation"]))) % 360
+                return deg
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
 def probe_media(path: str, timeout: float = 15.0) -> MediaInfo:
-    """Inspect a media file using ffprobe with strict UTF-8 decoding and timeout."""
+    """Inspect a media file using ffprobe with strict UTF-8 decoding, rotation & timeout."""
     info = MediaInfo(path=path)
     if not os.path.isfile(path):
         info.error = "Файл не найден"
@@ -116,6 +136,7 @@ def probe_media(path: str, timeout: float = 15.0) -> MediaInfo:
             info.video_codec = str(stream.get("codec_name") or "")
             info.width = int(stream.get("width") or 0)
             info.height = int(stream.get("height") or 0)
+            info.rotation = _extract_stream_rotation(stream)
             fps = _parse_fraction(str(stream.get("avg_frame_rate") or ""))
             if fps <= 0:
                 fps = _parse_fraction(str(stream.get("r_frame_rate") or ""))
@@ -140,24 +161,30 @@ def probe_media(path: str, timeout: float = 15.0) -> MediaInfo:
 def extract_thumbnail(
     path: str,
     duration: float = 0.0,
+    seek_override: Optional[float] = None,
     max_size: tuple[int, int] = (320, 180),
     timeout: float = 10.0,
 ) -> Optional[Image.Image]:
-    """Extract a single preview frame into memory (zero temporary files)."""
+    """Extract a single preview frame into memory (supports exact Trim Scrubbing timestamp)."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg or not os.path.isfile(path):
         return None
 
-    seek_sec = 0.0
-    if duration > 2.0:
+    if seek_override is not None:
+        seek_sec = max(0.0, seek_override)
+        if duration > 0.2:
+            seek_sec = min(seek_sec, max(0.0, duration - 0.1))
+    elif duration > 2.0:
         seek_sec = min(duration * 0.1, 5.0)
+    else:
+        seek_sec = 0.0
 
     cmd = [
         ffmpeg,
         "-nostdin",
         "-hide_banner",
         "-loglevel", "error",
-        "-ss", f"{seek_sec:.2f}",
+        "-ss", f"{seek_sec:.3f}",
         "-i", path,
         "-frames:v", "1",
         "-vf", f"scale={max_size[0]}:{max_size[1]}:force_original_aspect_ratio=decrease",
@@ -187,11 +214,38 @@ def extract_thumbnail(
         return None
 
 
+def _test_hw_encoder(ffmpeg: str, encoder: str, timeout: float) -> bool:
+    test_cmd = [
+        ffmpeg,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", "color=c=black:s=256x256:d=0.1",
+        "-frames:v", "1",
+        "-pix_fmt", "yuv420p",
+        "-c:v", encoder,
+        "-f", "null",
+        "-",
+    ]
+    try:
+        probe = subprocess.run(
+            test_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=subprocess_no_window_flags(),
+        )
+        return probe.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def detect_gpu_capability(timeout_per_test: float = 4.0) -> GpuCapability:
-    """Detect a genuinely working hardware H.264 encoder via a 1-frame live probe."""
+    """Detect genuinely working hardware H.264 & HEVC encoders via 1-frame live probes."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        return GpuCapability(encoder=None, vendor_label="CPU (x264)", available=False)
+        return GpuCapability(encoder=None, hevc_encoder=None, vendor_label="CPU (x264)", available=False)
 
     try:
         enc_res = subprocess.run(
@@ -206,35 +260,17 @@ def detect_gpu_capability(timeout_per_test: float = 4.0) -> GpuCapability:
         )
         listed = enc_res.stdout or ""
     except (subprocess.TimeoutExpired, OSError):
-        return GpuCapability(encoder=None, vendor_label="CPU (x264)", available=False)
+        return GpuCapability(encoder=None, hevc_encoder=None, vendor_label="CPU (x264)", available=False)
 
-    for encoder, label in GPU_CANDIDATES:
-        if encoder not in listed:
-            continue
-        test_cmd = [
-            ffmpeg,
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel", "error",
-            "-f", "lavfi",
-            "-i", "color=c=black:s=256x256:d=0.1",
-            "-frames:v", "1",
-            "-pix_fmt", "yuv420p",
-            "-c:v", encoder,
-            "-f", "null",
-            "-",
-        ]
-        try:
-            probe = subprocess.run(
-                test_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=timeout_per_test,
-                creationflags=subprocess_no_window_flags(),
+    for h264_enc, hevc_enc, label in GPU_VENDORS:
+        h264_ok = (h264_enc in listed) and _test_hw_encoder(ffmpeg, h264_enc, timeout_per_test)
+        if h264_ok:
+            hevc_ok = (hevc_enc in listed) and _test_hw_encoder(ffmpeg, hevc_enc, timeout_per_test)
+            return GpuCapability(
+                encoder=h264_enc,
+                hevc_encoder=hevc_enc if hevc_ok else None,
+                vendor_label=label,
+                available=True,
             )
-            if probe.returncode == 0:
-                return GpuCapability(encoder=encoder, vendor_label=label, available=True)
-        except (subprocess.TimeoutExpired, OSError):
-            continue
 
-    return GpuCapability(encoder=None, vendor_label="CPU (x264)", available=False)
+    return GpuCapability(encoder=None, hevc_encoder=None, vendor_label="CPU (x264)", available=False)

@@ -4,7 +4,14 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .models import ConversionMode, ConversionOptions, MediaInfo, QualityPreset
+from .models import (
+    BitrateEstimate,
+    ConversionMode,
+    ConversionOptions,
+    MediaInfo,
+    QualityPreset,
+    VideoCodecChoice,
+)
 
 
 VIDEO_FORMATS = ["mp4", "mkv", "avi", "mov", "webm", "flv"]
@@ -12,6 +19,8 @@ TARGET_SIZE_FORMATS = ["mp4", "webm"]
 REMUX_FORMATS = ["mp4", "mkv", "mov"]
 GIF_FORMATS = ["gif"]
 AUDIO_FORMATS = ["mp3", "m4a", "wav", "flac", "ogg"]
+
+HEVC_CAPABLE_FORMATS = {"mp4", "mkv", "mov"}
 
 FORMATS_BY_MODE: dict[ConversionMode, list[str]] = {
     ConversionMode.VIDEO: VIDEO_FORMATS,
@@ -21,17 +30,16 @@ FORMATS_BY_MODE: dict[ConversionMode, list[str]] = {
     ConversionMode.AUDIO: AUDIO_FORMATS,
 }
 
-# Video codecs broadly supported for stream copy in each container
 _REMUX_VIDEO_COMPAT: dict[str, set[str]] = {
     "mp4": {"h264", "hevc", "mpeg4", "av1", "vp9", "mpeg2video"},
     "mov": {"h264", "hevc", "mpeg4", "prores", "mjpeg", "dnxhd"},
-    "mkv": set(),  # MKV accepts practically any video codec
+    "mkv": set(),
 }
 
 _REMUX_AUDIO_COMPAT: dict[str, set[str]] = {
     "mp4": {"aac", "mp3", "ac3", "eac3", "opus", "alac", "flac", "mp2"},
     "mov": {"aac", "mp3", "ac3", "alac", "pcm_s16le", "pcm_s24le", "pcm_s16be"},
-    "mkv": set(),  # MKV accepts practically any audio codec
+    "mkv": set(),
 }
 
 _X264_CRF = {
@@ -40,10 +48,22 @@ _X264_CRF = {
     QualityPreset.COMPACT: 28,
 }
 
-_GPU_CQ = {
+_X265_CRF = {
+    QualityPreset.HIGH: 21,
+    QualityPreset.BALANCED: 26,
+    QualityPreset.COMPACT: 31,
+}
+
+_GPU_H264_CQ = {
     QualityPreset.HIGH: 19,
     QualityPreset.BALANCED: 24,
     QualityPreset.COMPACT: 30,
+}
+
+_GPU_HEVC_CQ = {
+    QualityPreset.HIGH: 21,
+    QualityPreset.BALANCED: 26,
+    QualityPreset.COMPACT: 31,
 }
 
 _VP9_CRF = {
@@ -59,7 +79,6 @@ _MPEG4_Q = {
 }
 
 _AUDIO_CODEC_MAP: dict[str, tuple[str, bool]] = {
-    # ext -> (codec_name, uses_bitrate)
     "mp3": ("libmp3lame", True),
     "m4a": ("aac", True),
     "wav": ("pcm_s16le", False),
@@ -119,6 +138,87 @@ def compute_effective_duration(media: Optional[MediaInfo], options: ConversionOp
     return clip_duration
 
 
+def _estimate_output_dimensions(
+    media: Optional[MediaInfo],
+    options: ConversionOptions,
+) -> tuple[int, int]:
+    """Predict final encoded frame dimensions (accounting for phone rotation + user filters)."""
+    if media is None or not media.display_width or not media.display_height:
+        return 0, 0
+    w, h = media.display_width, media.display_height
+    if options.rotate_deg in (90, 270):
+        w, h = h, w
+    if options.resolution_height and h > 0:
+        scale_w = int(round((w * options.resolution_height / h) / 2.0)) * 2
+        return max(2, scale_w), options.resolution_height
+    return (w // 2) * 2, (h // 2) * 2
+
+
+def estimate_target_bitrate(
+    media: Optional[MediaInfo],
+    options: ConversionOptions,
+) -> Optional[BitrateEstimate]:
+    """Compute target video/audio bitrates and human-readable quality guidance."""
+    eff_dur = compute_effective_duration(media, options)
+    if eff_dur <= 0 or options.target_size_mb <= 0:
+        return None
+
+    has_output_audio = (not options.mute_audio) and (media is None or media.has_audio)
+    # Use conservative 93% budget on very short clips (<6s) and 95% on normal clips for mux overhead
+    overhead_factor = 0.91 if eff_dur < 6.0 else 0.945
+    total_kbps = (options.target_size_mb * 1024 * 1024 * 8 * overhead_factor) / eff_dur / 1000.0
+
+    if has_output_audio:
+        if total_kbps > 700:
+            audio_kbps = 128
+        elif total_kbps > 350:
+            audio_kbps = 96
+        else:
+            audio_kbps = 64
+    else:
+        audio_kbps = 0
+
+    raw_video_kbps = int(total_kbps - audio_kbps)
+    video_kbps = max(64, raw_video_kbps)
+    capped = False
+
+    # Prevent artificially bloating small/low-bitrate files when user picks a huge MB limit
+    if media and media.size_bytes > 0 and media.duration > 0:
+        src_total_kbps = (media.bitrate / 1000.0) if media.bitrate > 0 else ((media.size_bytes * 8) / media.duration / 1000.0)
+        sensible_ceiling = int(max(src_total_kbps * 1.35, 3500))
+        if video_kbps > sensible_ceiling and options.target_size_mb > (media.size_bytes / (1024 * 1024)) * 1.4:
+            video_kbps = sensible_ceiling
+            capped = True
+
+    _, out_h = _estimate_output_dimensions(media, options)
+    eff_h = out_h or 720
+    is_too_low = False
+
+    if total_kbps < 80:
+        hint = "Слишком малый лимит (< 80 кбит/с) — увеличьте МБ или обрежьте клип"
+        is_too_low = True
+    elif eff_h >= 1080 and video_kbps < 900:
+        hint = f"~{video_kbps} кбит/с видео • маловато для 1080p, советуем снизить разрешение до 720p/480p"
+        is_too_low = True
+    elif eff_h >= 720 and video_kbps < 450:
+        hint = f"~{video_kbps} кбит/с видео • плотное сжатие, для чёткости лучше выбрать 480p"
+        is_too_low = True
+    elif capped:
+        hint = f"~{video_kbps} кбит/с (потолок оригинала — без искусственного раздувания файла)"
+    else:
+        aud_part = f" + {audio_kbps} кбит/с аудио" if audio_kbps else " (без звука)"
+        hint = f"~{video_kbps} кбит/с видео{aud_part} • отличное качество"
+
+    return BitrateEstimate(
+        video_kbps=video_kbps,
+        audio_kbps=audio_kbps,
+        effective_duration=eff_dur,
+        capped_by_source=capped,
+        quality_hint=hint,
+        is_too_low=is_too_low,
+    )
+
+
 def validate_options_for_media(media: Optional[MediaInfo], options: ConversionOptions) -> list[str]:
     """Validate conversion options against MediaInfo; raises ValueError on fatal mismatch."""
     warnings: list[str] = []
@@ -147,25 +247,29 @@ def validate_options_for_media(media: Optional[MediaInfo], options: ConversionOp
         raise ValueError("Скорость должна быть в пределах от 0.25x до 8.0x.")
 
     if options.mode == ConversionMode.AUDIO:
-        if media and not media.has_audio:
+        if media and media.error is None and not media.has_audio:
             raise ValueError("В выбранном файле нет аудиодорожки для извлечения.")
     else:
         if media and media.error is None and not media.has_video:
-            raise ValueError("В выбранном файле нет видеодорожки.")
+            raise ValueError("В выбранном файле нет видеодорожки (переключитесь в режим «Аудио»).")
 
     if options.mode == ConversionMode.TARGET_SIZE:
         if options.target_size_mb < 0.2:
             raise ValueError("Целевой размер должен быть не менее 0.2 МБ.")
-        eff_dur = compute_effective_duration(media, options)
-        if eff_dur <= 0:
+        est = estimate_target_bitrate(media, options)
+        if est is None or est.effective_duration <= 0:
             raise ValueError(
                 "Не удалось определить длительность видео для расчёта битрейта под целевой размер."
             )
-        total_kbps = (options.target_size_mb * 1024 * 1024 * 8 * 0.95) / eff_dur / 1000.0
+        total_kbps = (options.target_size_mb * 1024 * 1024 * 8 * 0.945) / est.effective_duration / 1000.0
         if total_kbps < 80:
             raise ValueError(
                 f"Целевой размер {options.target_size_mb:.1f} МБ слишком мал для ролика длительностью "
-                f"{eff_dur:.0f} сек (получается < 80 кбит/с). Увеличьте лимит или обрежьте видео."
+                f"{est.effective_duration:.0f} сек (< 80 кбит/с). Увеличьте лимит или обрежьте видео."
+            )
+        if est.capped_by_source:
+            warnings.append(
+                "Исходный файл уже компактнее выбранного лимита — битрейт ограничен, чтобы не раздувать размер."
             )
 
     if options.mode == ConversionMode.REMUX and media and media.error is None:
@@ -192,7 +296,6 @@ def validate_options_for_media(media: Optional[MediaInfo], options: ConversionOp
 
 
 def _build_input_trim_args(options: ConversionOptions) -> list[str]:
-    """Input-side seeking/duration args so trim stays exact even with speed filters."""
     args: list[str] = []
     start = options.trim_start if (options.trim_start is not None and options.trim_start > 0) else None
     if start is not None:
@@ -215,7 +318,6 @@ def _build_video_filters(options: ConversionOptions, ensure_even: bool = True) -
         vf.append("transpose=2")
 
     if options.resolution_height:
-        # Preserve aspect ratio and guarantee even width divisible by 2
         vf.append(f"scale=-2:{options.resolution_height}")
     elif ensure_even:
         vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
@@ -229,18 +331,45 @@ def _build_video_filters(options: ConversionOptions, ensure_even: bool = True) -
     return vf
 
 
-def _build_h264_encoder_args(options: ConversionOptions) -> list[str]:
-    if options.use_gpu and options.gpu_encoder:
-        cq = _GPU_CQ[options.quality]
-        enc = options.gpu_encoder
-        if enc == "h264_nvenc":
-            return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"]
-        if enc == "h264_amf":
-            return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", str(cq), "-qp_p", str(cq)]
-        if enc == "h264_qsv":
-            return ["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", str(cq)]
+def _build_video_encoder_args(
+    options: ConversionOptions,
+    media: Optional[MediaInfo],
+    ext: str,
+    warnings: list[str],
+) -> tuple[list[str], bool]:
+    """Build H.264 or HEVC encoder args with automatic GPU resolution bounds checking."""
+    want_hevc = (options.video_codec == VideoCodecChoice.HEVC) and (ext in HEVC_CAPABLE_FORMATS)
+    out_w, out_h = _estimate_output_dimensions(media, options)
+
+    hw_enc = options.gpu_hevc_encoder if want_hevc else options.gpu_encoder
+    can_use_gpu = bool(options.use_gpu and hw_enc)
+
+    if can_use_gpu and out_w > 0 and out_h > 0:
+        max_dim = 8192 if want_hevc else 4096
+        min_dim = 146
+        if max(out_w, out_h) > max_dim or min(out_w, out_h) < min_dim:
+            can_use_gpu = False
+            warnings.append(
+                f"Разрешение {out_w}×{out_h} выходит за аппаратные рамки GPU ({min_dim}..{max_dim} px) — переключено на CPU."
+            )
+
+    tag_args = ["-tag:v", "hvc1"] if (want_hevc and ext in ("mp4", "mov")) else []
+
+    if can_use_gpu and hw_enc:
+        cq = (_GPU_HEVC_CQ if want_hevc else _GPU_H264_CQ)[options.quality]
+        if "nvenc" in hw_enc:
+            return ["-c:v", hw_enc, "-preset", "p4", "-rc", "vbr", "-cq", str(cq), "-b:v", "0"] + tag_args, True
+        if "amf" in hw_enc:
+            return ["-c:v", hw_enc, "-quality", "balanced", "-rc", "cqp", "-qp_i", str(cq), "-qp_p", str(cq)] + tag_args, True
+        if "qsv" in hw_enc:
+            return ["-c:v", hw_enc, "-preset", "medium", "-global_quality", str(cq)] + tag_args, True
+
+    if want_hevc:
+        crf = _X265_CRF[options.quality]
+        return ["-c:v", "libx265", "-preset", "medium", "-crf", str(crf)] + tag_args, False
+
     crf = _X264_CRF[options.quality]
-    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf)]
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(crf)], False
 
 
 def _common_prefix(ffmpeg_bin: str) -> list[str]:
@@ -312,6 +441,8 @@ def build_conversion_plan(
             if ext == "mkv":
                 cmd.extend(["-c:s", "copy"])
 
+        if trim_args:
+            cmd.extend(["-avoid_negative_ts", "make_zero"])
         if ext in ("mp4", "mov"):
             cmd.extend(["-movflags", "+faststart"])
         cmd.append(output_path)
@@ -325,7 +456,6 @@ def build_conversion_plan(
     if options.mode == ConversionMode.GIF:
         palette_path = os.path.join(temp_dir, "palette.png")
         base_vf = _build_video_filters(options, ensure_even=False)
-        # Drop any user target_fps or scale because GIF has its own explicit gif_fps and gif_width
         base_vf = [f for f in base_vf if not f.startswith(("fps=", "scale="))]
         gif_chain = list(base_vf)
         gif_chain.append(f"fps={options.gif_fps}")
@@ -340,8 +470,9 @@ def build_conversion_plan(
             + trim_args
             + [
                 "-i", input_path,
-                "-vf", f"{core_filter},palettegen=stats_mode=diff",
+                "-vf", f"{core_filter},palettegen=stats_mode=full",
                 "-frames:v", "1",
+                "-update", "1",
                 palette_path,
             ]
         )
@@ -358,37 +489,44 @@ def build_conversion_plan(
         )
         return ConversionPlan(
             passes=[
-                FFmpegPass(cmd=pass1, stage_label="GIF 1/2: подбор палитры", progress_start=0.0, progress_end=0.35),
-                FFmpegPass(cmd=pass2, stage_label="GIF 2/2: сборка анимации", progress_start=0.35, progress_end=1.0),
+                FFmpegPass(cmd=pass1, stage_label="GIF 1/2: подбор палитры", progress_start=0.0, progress_end=0.15),
+                FFmpegPass(cmd=pass2, stage_label="GIF 2/2: сборка анимации", progress_start=0.15, progress_end=1.0),
             ],
             expected_duration=expected_duration,
             warnings=warnings,
         )
 
-    # 4. TARGET SIZE MODE (2-pass bitrate calculation)
+    # 4. TARGET SIZE MODE (2-pass bitrate calculation with ceiling & VBV buffer)
     if options.mode == ConversionMode.TARGET_SIZE:
-        has_output_audio = (not options.mute_audio) and (media is None or media.has_audio)
-        total_kbps = (options.target_size_mb * 1024 * 1024 * 8 * 0.94) / expected_duration / 1000.0
-        if has_output_audio:
-            if total_kbps > 700:
-                audio_kbps = 128
-            elif total_kbps > 350:
-                audio_kbps = 96
-            else:
-                audio_kbps = 64
-        else:
-            audio_kbps = 0
+        est = estimate_target_bitrate(media, options)
+        assert est is not None
+        has_output_audio = est.audio_kbps > 0
+        video_kbps = est.video_kbps
+        audio_kbps = est.audio_kbps
+        maxrate_kbps = int(video_kbps * 1.35)
+        bufsize_kbps = int(video_kbps * 2.0)
 
-        video_kbps = max(64, int(total_kbps - audio_kbps))
         passlog = os.path.join(temp_dir, "ffmpeg2pass")
         vf = _build_video_filters(options, ensure_even=True)
         af = build_atempo_chain(options.speed) if has_output_audio else []
 
         if ext == "webm":
-            v_enc = ["-c:v", "libvpx-vp9", "-b:v", f"{video_kbps}k", "-row-mt", "1", "-deadline", "good", "-cpu-used", "2"]
+            v_enc = [
+                "-c:v", "libvpx-vp9",
+                "-b:v", f"{video_kbps}k",
+                "-maxrate", f"{maxrate_kbps}k",
+                "-bufsize", f"{bufsize_kbps}k",
+                "-row-mt", "1", "-deadline", "good", "-cpu-used", "2",
+            ]
             a_enc = ["-c:a", "libopus", "-b:a", f"{audio_kbps}k"]
         else:
-            v_enc = ["-c:v", "libx264", "-preset", "medium", "-b:v", f"{video_kbps}k"]
+            v_enc = [
+                "-c:v", "libx264",
+                "-preset", "medium",
+                "-b:v", f"{video_kbps}k",
+                "-maxrate", f"{maxrate_kbps}k",
+                "-bufsize", f"{bufsize_kbps}k",
+            ]
             a_enc = ["-c:a", "aac", "-b:a", f"{audio_kbps}k"]
 
         pass1 = _common_prefix(ffmpeg_bin) + trim_args + ["-i", input_path, "-map", "0:v:0"]
@@ -416,13 +554,13 @@ def build_conversion_plan(
             passes=[
                 FFmpegPass(
                     cmd=pass1,
-                    stage_label=f"Сжатие под {options.target_size_mb:g} МБ • проход 1/2 (~{video_kbps} кбит/с)",
+                    stage_label=f"Под {options.target_size_mb:g} МБ • проход 1/2 (~{video_kbps} кбит/с)",
                     progress_start=0.0,
                     progress_end=0.45,
                 ),
                 FFmpegPass(
                     cmd=pass2,
-                    stage_label=f"Сжатие под {options.target_size_mb:g} МБ • проход 2/2",
+                    stage_label=f"Под {options.target_size_mb:g} МБ • проход 2/2",
                     progress_start=0.45,
                     progress_end=1.0,
                 ),
@@ -445,6 +583,7 @@ def build_conversion_plan(
         cmd.extend(["-af", ",".join(af)])
 
     cmd.extend(["-pix_fmt", "yuv420p"])
+    used_gpu = False
 
     if ext == "webm":
         crf = _VP9_CRF[options.quality]
@@ -461,15 +600,18 @@ def build_conversion_plan(
         else:
             cmd.append("-an")
     elif ext == "flv":
-        cmd.extend(_build_h264_encoder_args(options))
+        # Classic FLV muxer expects H.264
+        flv_opts = ConversionOptions(**{**options.__dict__, "video_codec": VideoCodecChoice.H264})
+        v_args, used_gpu = _build_video_encoder_args(flv_opts, media, ext, warnings)
+        cmd.extend(v_args)
         if has_output_audio:
-            # FLV strictly prefers 44100/22050/11025 Hz audio
             cmd.extend(["-c:a", "aac", "-ar", "44100", "-b:a", "128k"])
         else:
             cmd.append("-an")
     else:
         # mp4, mkv, mov
-        cmd.extend(_build_h264_encoder_args(options))
+        v_args, used_gpu = _build_video_encoder_args(options, media, ext, warnings)
+        cmd.extend(v_args)
         if has_output_audio:
             cmd.extend(["-c:a", "aac", "-b:a", "192k"])
         else:
@@ -478,9 +620,13 @@ def build_conversion_plan(
             cmd.extend(["-movflags", "+faststart"])
 
     cmd.append(output_path)
-    stage_label = f"Конвертация в .{ext}"
-    if options.use_gpu and options.gpu_encoder and ext in ("mp4", "mkv", "mov", "flv"):
-        stage_label += " (GPU)"
+    codec_tag = "HEVC" if (options.video_codec == VideoCodecChoice.HEVC and ext in HEVC_CAPABLE_FORMATS) else ""
+    stage_parts = [f"Конвертация в .{ext}"]
+    if codec_tag:
+        stage_parts.append(codec_tag)
+    if used_gpu:
+        stage_parts.append("GPU")
+    stage_label = " • ".join(stage_parts)
 
     return ConversionPlan(
         passes=[FFmpegPass(cmd=cmd, stage_label=stage_label)],

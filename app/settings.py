@@ -10,11 +10,12 @@ from typing import Optional
 
 @dataclass
 class AppSettings:
-    appearance_mode: str = "dark"      # "dark" | "light" | "system"
+    appearance_mode: str = "dark"       # "dark" | "light"
     last_input_dir: str = ""
-    output_dir: str = ""               # "" = same folder as input
+    output_dir: str = ""                # "" = same folder as input
     default_mode: str = "video"
     default_format: str = "mp4"
+    default_video_codec: str = "h264"   # "h264" | "hevc"
     default_quality: str = "balanced"
     use_gpu: bool = True
     sound_on_finish: bool = True

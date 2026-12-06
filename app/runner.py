@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import os
 import re
 import subprocess
 import tempfile
 import threading
 import time
-from pathlib import Path
 from typing import Callable, Optional
 
+from .logger import get_logger
 from .models import (
     ConversionOptions,
     JobProgress,
@@ -21,6 +22,7 @@ from .probe import find_ffmpeg, probe_media
 from .utils import (
     build_unique_output_path,
     check_directory_writable,
+    retry_remove_file,
     subprocess_no_window_flags,
 )
 
@@ -28,10 +30,10 @@ ProgressCallback = Callable[[JobProgress], None]
 LogCallback = Callable[[str], None]
 
 _SPEED_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)x")
+_LOG = get_logger("runner")
 
 
 def _parse_out_time_str(raw: str) -> Optional[float]:
-    # Format: HH:MM:SS.mmmmmm
     parts = raw.strip().split(":")
     if len(parts) != 3:
         return None
@@ -41,21 +43,20 @@ def _parse_out_time_str(raw: str) -> Optional[float]:
         return None
 
 
-def _safe_remove_file(path: Optional[str]) -> None:
-    if not path:
-        return
-    try:
-        p = Path(path)
-        if p.exists() and p.is_file():
-            p.unlink()
-    except OSError:
-        pass
+def _plan_uses_hw_encoder(plan: ConversionPlan) -> bool:
+    hw_names = {"h264_nvenc", "hevc_nvenc", "h264_amf", "hevc_amf", "h264_qsv", "hevc_qsv"}
+    for p in plan.passes:
+        if any(tok in hw_names for tok in p.cmd):
+            return True
+    return False
 
 
 class FFmpegRunner:
-    """Leak-free, cancellable FFmpeg runner with live progress and bounded log memory."""
+    """Leak-free, cancellable FFmpeg runner with GPU->CPU fallback and throttled telemetry."""
 
-    def __init__(self, max_log_lines: int = 200) -> None:
+    PROGRESS_THROTTLE_SEC = 0.06
+
+    def __init__(self, max_log_lines: int = 250) -> None:
         self._max_log_lines = max_log_lines
         self._lock = threading.Lock()
         self._active_proc: Optional[subprocess.Popen[str]] = None
@@ -135,7 +136,6 @@ class FFmpegRunner:
         except OSError:
             pass
 
-        # Ensure we have MediaInfo for accurate validation & progress
         if media is None or media.error is not None:
             media = probe_media(input_path)
 
@@ -161,9 +161,10 @@ class FFmpegRunner:
             reserved_output_paths.add(output_path)
 
         output_created_by_us = not os.path.exists(output_path)
+        used_cpu_fallback = False
 
         try:
-            with tempfile.TemporaryDirectory(prefix="vidconv_") as temp_dir:
+            with tempfile.TemporaryDirectory(prefix="vidconv_", ignore_cleanup_errors=True) as temp_dir:
                 try:
                     plan: ConversionPlan = build_conversion_plan(
                         ffmpeg_bin=ffmpeg_bin,
@@ -184,51 +185,72 @@ class FFmpegRunner:
                 for w in plan.warnings:
                     emit_log(f"[Предупреждение] {w}")
 
-                for pass_spec in plan.passes:
-                    if self._cancel_event.is_set():
-                        if output_created_by_us:
-                            _safe_remove_file(output_path)
-                        return JobResult(
-                            item_id=item_id,
-                            success=False,
-                            cancelled=True,
-                            input_size_bytes=input_size,
-                            elapsed_seconds=time.monotonic() - started_at,
-                            log_tail=list(log_ring),
-                        )
+                rc = self._run_plan(
+                    item_id=item_id,
+                    plan=plan,
+                    on_progress=on_progress,
+                    emit_log=emit_log,
+                )
 
-                    rc = self._execute_pass(
+                # Automatic transparent GPU -> CPU fallback if hardware encoder rejected stream/session
+                if (
+                    rc != 0
+                    and not self._cancel_event.is_set()
+                    and _plan_uses_hw_encoder(plan)
+                ):
+                    _LOG.warning("Hardware encoder failed (rc=%s) for %s; falling back to CPU", rc, input_path)
+                    emit_log("[Авто-возврат] Кодировщик GPU вернул ошибку — автоматический повтор на CPU...")
+                    if output_created_by_us:
+                        retry_remove_file(output_path)
+
+                    cpu_options = dataclasses.replace(
+                        options,
+                        use_gpu=False,
+                        gpu_encoder=None,
+                        gpu_hevc_encoder=None,
+                    )
+                    cpu_plan = build_conversion_plan(
+                        ffmpeg_bin=ffmpeg_bin,
+                        input_path=input_path,
+                        output_path=output_path,
+                        options=cpu_options,
+                        media=media,
+                        temp_dir=temp_dir,
+                    )
+                    used_cpu_fallback = True
+                    rc = self._run_plan(
                         item_id=item_id,
-                        pass_spec=pass_spec,
-                        expected_duration=plan.expected_duration,
+                        plan=cpu_plan,
                         on_progress=on_progress,
                         emit_log=emit_log,
                     )
 
-                    if self._cancel_event.is_set():
-                        if output_created_by_us:
-                            _safe_remove_file(output_path)
-                        return JobResult(
-                            item_id=item_id,
-                            success=False,
-                            cancelled=True,
-                            input_size_bytes=input_size,
-                            elapsed_seconds=time.monotonic() - started_at,
-                            log_tail=list(log_ring),
-                        )
+                if self._cancel_event.is_set():
+                    if output_created_by_us:
+                        retry_remove_file(output_path)
+                    return JobResult(
+                        item_id=item_id,
+                        success=False,
+                        cancelled=True,
+                        input_size_bytes=input_size,
+                        elapsed_seconds=time.monotonic() - started_at,
+                        log_tail=list(log_ring),
+                    )
 
-                    if rc != 0:
-                        if output_created_by_us:
-                            _safe_remove_file(output_path)
-                        error_summary = self._extract_error_summary(log_ring)
-                        return JobResult(
-                            item_id=item_id,
-                            success=False,
-                            input_size_bytes=input_size,
-                            elapsed_seconds=time.monotonic() - started_at,
-                            error_message=error_summary,
-                            log_tail=list(log_ring),
-                        )
+                if rc != 0:
+                    if output_created_by_us:
+                        retry_remove_file(output_path)
+                    error_summary = self._extract_error_summary(log_ring)
+                    _LOG.error("FFmpeg failed for %s: %s", input_path, error_summary)
+                    return JobResult(
+                        item_id=item_id,
+                        success=False,
+                        used_cpu_fallback=used_cpu_fallback,
+                        input_size_bytes=input_size,
+                        elapsed_seconds=time.monotonic() - started_at,
+                        error_message=error_summary,
+                        log_tail=list(log_ring),
+                    )
 
             output_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
             if on_progress:
@@ -237,6 +259,7 @@ class FFmpegRunner:
             return JobResult(
                 item_id=item_id,
                 success=True,
+                used_cpu_fallback=used_cpu_fallback,
                 output_path=output_path,
                 input_size_bytes=input_size,
                 output_size_bytes=output_size,
@@ -244,8 +267,18 @@ class FFmpegRunner:
                 log_tail=list(log_ring),
             )
         except Exception as exc:
+            _LOG.exception("Unexpected error in run_single for %s", input_path)
             if output_created_by_us:
-                _safe_remove_file(output_path)
+                retry_remove_file(output_path)
+            if self._cancel_event.is_set():
+                return JobResult(
+                    item_id=item_id,
+                    success=False,
+                    cancelled=True,
+                    input_size_bytes=input_size,
+                    elapsed_seconds=time.monotonic() - started_at,
+                    log_tail=list(log_ring),
+                )
             return JobResult(
                 item_id=item_id,
                 success=False,
@@ -254,6 +287,27 @@ class FFmpegRunner:
                 error_message=str(exc),
                 log_tail=list(log_ring),
             )
+
+    def _run_plan(
+        self,
+        item_id: str,
+        plan: ConversionPlan,
+        on_progress: Optional[ProgressCallback],
+        emit_log: LogCallback,
+    ) -> int:
+        for pass_spec in plan.passes:
+            if self._cancel_event.is_set():
+                return -1
+            rc = self._execute_pass(
+                item_id=item_id,
+                pass_spec=pass_spec,
+                expected_duration=plan.expected_duration,
+                on_progress=on_progress,
+                emit_log=emit_log,
+            )
+            if self._cancel_event.is_set() or rc != 0:
+                return rc if rc != 0 else -1
+        return 0
 
     def _execute_pass(
         self,
@@ -278,10 +332,17 @@ class FFmpegRunner:
             creationflags=subprocess_no_window_flags(),
         )
 
+        # Atomic check-and-set to eliminate Popen vs cancel() race window
         with self._lock:
-            self._active_proc = proc
+            if self._cancel_event.is_set():
+                abort_now = True
+            else:
+                self._active_proc = proc
+                abort_now = False
 
-        # Drain stderr concurrently in a dedicated thread to avoid OS pipe deadlocks
+        if abort_now:
+            self._terminate_process(proc)
+
         def _drain_stderr() -> None:
             if proc.stderr is None:
                 return
@@ -297,12 +358,13 @@ class FFmpegRunner:
         stderr_thread.start()
 
         pass_started = time.monotonic()
+        last_progress_emit = 0.0
         current_speed: Optional[float] = None
         current_out_sec: float = 0.0
         span = max(0.001, pass_spec.progress_end - pass_spec.progress_start)
 
         try:
-            if on_progress:
+            if on_progress and not abort_now:
                 on_progress(
                     JobProgress(
                         item_id=item_id,
@@ -311,7 +373,7 @@ class FFmpegRunner:
                     )
                 )
 
-            if proc.stdout is not None:
+            if proc.stdout is not None and not abort_now:
                 for raw_line in proc.stdout:
                     if self._cancel_event.is_set():
                         self._terminate_process(proc)
@@ -343,9 +405,15 @@ class FFmpegRunner:
                             except ValueError:
                                 pass
                     elif key == "progress":
+                        now = time.monotonic()
+                        is_end = val == "end"
+                        if not is_end and (now - last_progress_emit) < self.PROGRESS_THROTTLE_SEC:
+                            continue
+                        last_progress_emit = now
+
                         local_frac = 0.0
                         eta_sec: Optional[float] = None
-                        if val == "end":
+                        if is_end:
                             local_frac = 1.0
                             eta_sec = 0.0 if pass_spec.progress_end >= 0.999 else None
                         elif expected_duration > 0:
@@ -354,7 +422,7 @@ class FFmpegRunner:
                             if current_speed and current_speed > 0:
                                 eta_sec = remaining_media / current_speed
                             elif local_frac > 0.03:
-                                elapsed = time.monotonic() - pass_started
+                                elapsed = now - pass_started
                                 eta_sec = elapsed * (1.0 - local_frac) / local_frac
 
                         total_frac = pass_spec.progress_start + local_frac * span
@@ -397,13 +465,15 @@ class FFmpegRunner:
 
     @staticmethod
     def _extract_error_summary(log_ring: collections.deque[str]) -> str:
-        # Filter useful error lines (preferring lines with Error / Invalid / No such / failed / not divisible)
         lines = [ln for ln in log_ring if not ln.startswith(">>>")]
         priority = [
             ln for ln in lines
             if any(
                 kw in ln.lower()
-                for kw in ("error", "invalid", "failed", "cannot", "unable", "no such", "permission", "not divisible", "unsupported")
+                for kw in (
+                    "error", "invalid", "failed", "cannot", "unable",
+                    "no such", "permission", "not divisible", "unsupported",
+                )
             )
         ]
         selected = priority[-6:] if priority else lines[-8:]
